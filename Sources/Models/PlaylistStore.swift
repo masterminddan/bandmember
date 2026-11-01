@@ -330,6 +330,27 @@ class PlaylistStore: ObservableObject {
         }
     }
 
+    /// The left and right arrow keys, as in Finder's list view. Right
+    /// unfolds the selected group; left folds it, and on a track inside a
+    /// group moves the selection up to the group's header instead. With
+    /// `all`, every group folds or unfolds together (Option held).
+    func arrowKey(expand: Bool, all: Bool = false) {
+        if all {
+            setAllGroupsCollapsed(!expand)
+            return
+        }
+        guard let selected = firstSelectedIndex,
+              let header = groupHeaderIndex(forItemAt: selected) else { return }
+        let headerID = items[header].id
+        if expand {
+            setGroupCollapsed(false, groupID: headerID)
+        } else if items[selected].isGroup {
+            setGroupCollapsed(true, groupID: headerID)
+        } else {
+            selectedIDs = [headerID]
+        }
+    }
+
     func setAllGroupsCollapsed(_ collapsed: Bool) {
         let groupIDs = items.filter(\.isGroup).map(\.id)
         if collapsed {

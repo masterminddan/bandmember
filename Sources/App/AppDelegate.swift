@@ -57,6 +57,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 debugLog("[KEY] Escape pressed")
                 NotificationCenter.default.post(name: .escapePressed, object: nil)
                 return nil
+            case 123, 124: // Left / right arrow: fold or unfold the selected group
+                self.store?.arrowKey(expand: event.keyCode == 124,
+                                     all: event.modifierFlags.contains(.option))
+                return nil
             default:
                 return event
             }
