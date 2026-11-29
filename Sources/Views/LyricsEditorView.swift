@@ -1346,7 +1346,9 @@ private struct AddLyricsSheet: View {
             TextEditor(text: $text)
                 .font(.body)
                 .focused($focused)
-                .frame(minWidth: 460, minHeight: 280)
+                // Fixed size: a TextEditor reports a near-unbounded ideal height,
+                // and a sheet sized to that overran the screen.
+                .frame(width: 480, height: 300)
                 .overlay(
                     RoundedRectangle(cornerRadius: 4)
                         .strokeBorder(Color.secondary.opacity(0.3))
