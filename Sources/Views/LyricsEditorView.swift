@@ -1346,9 +1346,7 @@ private struct AddLyricsSheet: View {
             TextEditor(text: $text)
                 .font(.body)
                 .focused($focused)
-                // Fixed size: a TextEditor reports a near-unbounded ideal height,
-                // and a sheet sized to that overran the screen.
-                .frame(width: 480, height: 300)
+                .frame(height: 300)
                 .overlay(
                     RoundedRectangle(cornerRadius: 4)
                         .strokeBorder(Color.secondary.opacity(0.3))
@@ -1376,6 +1374,11 @@ private struct AddLyricsSheet: View {
             }
         }
         .padding(16)
+        // The sheet proposes no width, and the wrapping description text
+        // (`fixedSize` vertical) then measures its height against a sliver
+        // of width, which balloons the sheet to several screens tall. A
+        // fixed outer width gives it something real to wrap against.
+        .frame(width: 520)
         .onAppear { DispatchQueue.main.async { focused = true } }
     }
 }
