@@ -91,7 +91,15 @@ final class LyricsEditorModel: ObservableObject {
     @Published var doc: LyricsDocument
     @Published var currentTime: Double = 0
     @Published var isPlaying: Bool = false
-    @Published var selectedSegmentID: UUID? = nil
+    /// Every selected lyric. Clicks replace it, ⇧-click extends it over a
+    /// time range, ⌘-click toggles one, and a rubber band on empty timeline
+    /// replaces (or with ⇧ adds to) it.
+    @Published var selectedSegmentIDs: Set<UUID> = []
+    /// The lyric the selected-lyric panel shows and the anchor ⇧-click
+    /// ranges extend from. Always a member of `selectedSegmentIDs` when set.
+    @Published var primarySelectionID: UUID? = nil
+    /// Read-only alias kept for the many single-selection call sites.
+    var selectedSegmentID: UUID? { primarySelectionID }
     @Published var waveform: WaveformData? = nil
     /// True iff the in-memory `doc` differs from what was last persisted to
     /// the sidecar. Drives the Save button's enabled state and styling; on
@@ -112,6 +120,14 @@ final class LyricsEditorModel: ObservableObject {
     private var dragContext: DragContext?
     private struct DragContext {
         let segmentID: UUID
+        /// The lyrics the drag moves. A move drag on a selected lyric moves
+        /// the whole selection; edge drags and drags on an unselected
+        /// lyric move just that one. Snapshotted so each update is
+        /// relative to where they started.
+        let members: [NeighborSnapshot]
+        /// Bounds of the block `members` span at drag start. Neighbor
+        /// pushes and elastic rescales treat the block as one lyric;
+        /// unselected lyrics inside the block are left alone.
         let originalStart: Double
         let originalEnd: Double
         let retainOrder: Bool
@@ -238,7 +254,58 @@ final class LyricsEditorModel: ObservableObject {
                 newID = seg.id
             }
         }
-        if newID != selectedSegmentID { selectedSegmentID = newID }
+        if newID != primarySelectionID || selectedSegmentIDs.count > 1 { select(newID) }
+    }
+
+    // MARK: - Selection
+
+    /// Replace the selection with `id` alone (or nothing).
+    func select(_ id: UUID?) {
+        selectedSegmentIDs = id.map { [$0] } ?? []
+        primarySelectionID = id
+    }
+
+    /// Replace the selection with `ids`. The primary stays if it is still
+    /// selected, otherwise it becomes the earliest selected lyric.
+    func select(_ ids: Set<UUID>) {
+        selectedSegmentIDs = ids
+        if let p = primarySelectionID, ids.contains(p) { return }
+        primarySelectionID = doc.segments.first(where: { ids.contains($0.id) })?.id
+    }
+
+    /// A click on a lyric rectangle. ⇧ extends the selection over every
+    /// lyric between the primary and `id` in time order; ⌘ toggles `id`;
+    /// plain replaces the selection.
+    func click(_ id: UUID, shift: Bool, command: Bool) {
+        if shift, let anchor = primarySelectionID,
+           let a = doc.segments.firstIndex(where: { $0.id == anchor }),
+           let b = doc.segments.firstIndex(where: { $0.id == id }) {
+            let range = doc.segments[min(a, b)...max(a, b)].map(\.id)
+            selectedSegmentIDs.formUnion(range)
+        } else if command {
+            if selectedSegmentIDs.contains(id) {
+                selectedSegmentIDs.remove(id)
+                if primarySelectionID == id {
+                    primarySelectionID = doc.segments.first(where: { selectedSegmentIDs.contains($0.id) })?.id
+                }
+            } else {
+                selectedSegmentIDs.insert(id)
+                primarySelectionID = id
+            }
+        } else {
+            select(id)
+        }
+    }
+
+    /// A drag starting on a lyric rectangle. Dragging a lyric that is
+    /// already part of the selection moves the whole selection, so the
+    /// selection is left alone; anything else is selected on its own.
+    func dragSelect(_ id: UUID) {
+        if !selectedSegmentIDs.contains(id) { select(id) }
+    }
+
+    func selectAll() {
+        select(Set(doc.segments.map(\.id)))
     }
 
     // MARK: - Snap
@@ -275,7 +342,7 @@ final class LyricsEditorModel: ObservableObject {
         let seg = LyricSegment(text: "New lyric", start: start, end: end)
         doc.segments.append(seg)
         doc.segments.sort { $0.start < $1.start }
-        selectedSegmentID = seg.id
+        select(seg.id)
         markDirty()
         debugLog(String(format: "[LYRIC-EDIT] addAtPlayhead: %.2f-%.2fs (now %d segments, dirty=true)",
                         start, end, doc.segments.count))
@@ -313,7 +380,7 @@ final class LyricsEditorModel: ObservableObject {
         }
         doc.segments.append(contentsOf: added)
         doc.segments.sort { $0.start < $1.start }
-        selectedSegmentID = added.first?.id
+        select(added.first?.id)
         markDirty()
         debugLog(String(format: "[LYRIC-EDIT] addLines: %d lines over %.2f-%.2fs (now %d segments, dirty=true)",
                         lines.count, start, end, doc.segments.count))
@@ -330,10 +397,11 @@ final class LyricsEditorModel: ObservableObject {
         return addLines(Self.lyricLines(from: text), from: start, to: end)
     }
 
+    /// Deletes every selected lyric.
     func deleteSelected() {
-        guard let id = selectedSegmentID else { return }
-        doc.segments.removeAll { $0.id == id }
-        selectedSegmentID = nil
+        guard !selectedSegmentIDs.isEmpty else { return }
+        doc.segments.removeAll { selectedSegmentIDs.contains($0.id) }
+        select(nil)
         markDirty()
     }
 
@@ -359,15 +427,16 @@ final class LyricsEditorModel: ObservableObject {
         markDirty()
     }
 
-    /// Shift the whole [start, end] of the selected lyric by `delta` seconds,
-    /// preserving duration. Used by left/right arrow keys. Retain-order is
+    /// Shift the whole [start, end] of every selected lyric by `delta`
+    /// seconds, preserving durations. Used by left/right arrow keys. Retain-order is
     /// honored when enabled — neighbors can be pushed / pulled in the same
     /// way as a drag — and `elastic` (⌥) rescales the rest of the song the
     /// way an ⌥-drag does.
     func nudgeSelected(by delta: Double, retainOrder: Bool, elastic: Bool = false) {
-        guard let id = selectedSegmentID,
+        guard let id = primarySelectionID,
               doc.segments.contains(where: { $0.id == id }) else { return }
-        beginDrag(segmentID: id, retainOrder: retainOrder, elastic: elastic)
+        // A move on a selected lyric moves the whole selection.
+        beginDrag(segmentID: id, kind: .move, retainOrder: retainOrder, elastic: elastic)
         updateDrag(kind: .move, translationSeconds: delta, snapMode: .off)
         endDrag()
     }
@@ -377,46 +446,77 @@ final class LyricsEditorModel: ObservableObject {
     /// Called by a segment-rectangle gesture on first onChanged. Captures
     /// neighbor state and settings for the drag so subsequent moves can push
     /// neighbors relative to where they started.
-    func beginDrag(segmentID id: UUID, retainOrder: Bool, elastic: Bool = false) {
-        guard let i = doc.segments.firstIndex(where: { $0.id == id }) else { return }
-        let seg = doc.segments[i]
+    func beginDrag(segmentID id: UUID, kind: LyricsDragKind = .move,
+                   retainOrder: Bool, elastic: Bool = false) {
+        guard doc.segments.contains(where: { $0.id == id }) else { return }
 
         func snapshot(_ s: LyricSegment) -> NeighborSnapshot {
             NeighborSnapshot(id: s.id, originalStart: s.start, originalEnd: s.end, connected: true)
         }
 
+        // Which lyrics move: the selection when moving one of its members,
+        // otherwise just the grabbed lyric.
+        let memberIDs: Set<UUID> = kind == .move && selectedSegmentIDs.contains(id)
+            ? selectedSegmentIDs : [id]
+        let members = doc.segments.filter { memberIDs.contains($0.id) }.map(snapshot)
+        guard let blockStart = members.map(\.originalStart).min(),
+              let blockEnd = members.map(\.originalEnd).max() else { return }
+
         // Neighbors in time order. `doc.segments` is sorted-by-start after
-        // the last commit, so adjacent indices are the right place to look.
-        let prev: NeighborSnapshot? = i > 0 ? {
-            let p = doc.segments[i - 1]
+        // the last commit, so the lyrics before the first member and after
+        // the last member are the right places to look.
+        guard let first = doc.segments.firstIndex(where: { memberIDs.contains($0.id) }),
+              let last = doc.segments.lastIndex(where: { memberIDs.contains($0.id) }) else { return }
+        let prev: NeighborSnapshot? = first > 0 ? {
+            let p = doc.segments[first - 1]
             return NeighborSnapshot(
                 id: p.id,
                 originalStart: p.start,
                 originalEnd: p.end,
-                connected: p.end <= seg.start + 0.001
+                connected: p.end <= blockStart + 0.001
             )
         }() : nil
-        let next: NeighborSnapshot? = i + 1 < doc.segments.count ? {
-            let n = doc.segments[i + 1]
+        let next: NeighborSnapshot? = last + 1 < doc.segments.count ? {
+            let n = doc.segments[last + 1]
             return NeighborSnapshot(
                 id: n.id,
                 originalStart: n.start,
                 originalEnd: n.end,
-                connected: n.start >= seg.end - 0.001
+                connected: n.start >= blockEnd - 0.001
             )
         }() : nil
 
         dragContext = DragContext(
             segmentID: id,
-            originalStart: seg.start,
-            originalEnd: seg.end,
+            members: members,
+            originalStart: blockStart,
+            originalEnd: blockEnd,
             retainOrder: retainOrder,
             prev: prev,
             next: next,
             elastic: elastic,
-            leaders: elastic ? doc.segments[..<i].map(snapshot) : [],
-            followers: elastic ? doc.segments[(i + 1)...].map(snapshot) : []
+            leaders: elastic ? doc.segments[..<first].map(snapshot) : [],
+            followers: elastic ? doc.segments[(last + 1)...].map(snapshot) : []
         )
+    }
+
+    /// Write the block's new bounds back to its members: a move shifts
+    /// every member by the block's displacement, an edge drag resizes the
+    /// single grabbed lyric.
+    private func applyBlock(kind: LyricsDragKind, ns: Double, ne: Double, ctx: DragContext) {
+        switch kind {
+        case .move:
+            let shift = ns - ctx.originalStart
+            for m in ctx.members {
+                guard let k = doc.segments.firstIndex(where: { $0.id == m.id }) else { continue }
+                doc.segments[k].start = m.originalStart + shift
+                doc.segments[k].end = m.originalEnd + shift
+            }
+        case .leftEdge, .rightEdge:
+            guard let k = doc.segments.firstIndex(where: { $0.id == ctx.segmentID }) else { return }
+            doc.segments[k].start = ns
+            doc.segments[k].end = ne
+        }
     }
 
     /// Apply a drag update during an ongoing drag. `translationSeconds` is
@@ -426,8 +526,7 @@ final class LyricsEditorModel: ObservableObject {
     func updateDrag(kind: LyricsDragKind,
                     translationSeconds dt: Double,
                     snapMode: SnapMode) {
-        guard let ctx = dragContext,
-              let i = doc.segments.firstIndex(where: { $0.id == ctx.segmentID }) else { return }
+        guard let ctx = dragContext else { return }
 
         let dur = ctx.originalEnd - ctx.originalStart
 
@@ -458,7 +557,7 @@ final class LyricsEditorModel: ObservableObject {
 
         if ctx.elastic {
             applyElastic(kind: kind, desiredStart: desiredStart, desiredEnd: desiredEnd,
-                         duration: dur, index: i, ctx: ctx)
+                         duration: dur, ctx: ctx)
             return
         }
 
@@ -468,8 +567,7 @@ final class LyricsEditorModel: ObservableObject {
                                     duration: dur,
                                     ctx: ctx)
 
-        doc.segments[i].start = ns
-        doc.segments[i].end = ne
+        applyBlock(kind: kind, ns: ns, ne: ne, ctx: ctx)
         applyNeighborPush(ns: ns, ne: ne, ctx: ctx)
     }
 
@@ -485,10 +583,11 @@ final class LyricsEditorModel: ObservableObject {
     /// their proportions, so a 45 s intro shortens every later line a little
     /// rather than crushing the next few to nothing. With no lyrics on a
     /// side, that side is bounded by the song itself. The dragged lyric is
-    /// clamped so every lyric on each side keeps `minLyricLength`.
+    /// clamped so every lyric on each side keeps `minLyricLength`. A group
+    /// drag moves the block rigidly; lyrics inside it are untouched.
     private func applyElastic(kind: LyricsDragKind,
                               desiredStart: Double, desiredEnd: Double,
-                              duration dur: Double, index i: Int, ctx: DragContext) {
+                              duration dur: Double, ctx: DragContext) {
         let minLen = Self.minLyricLength
         let headAnchor = ctx.leaders.first?.originalStart ?? 0
         let tailAnchor = ctx.followers.last?.originalEnd ?? duration
@@ -506,8 +605,7 @@ final class LyricsEditorModel: ObservableObject {
         case .rightEdge:
             ne = min(maxEnd, max(ns + minLen, ne))
         }
-        doc.segments[i].start = ns
-        doc.segments[i].end = ne
+        applyBlock(kind: kind, ns: ns, ne: ne, ctx: ctx)
 
         // Map each side's original span onto its new span, linearly.
         func rescale(_ side: [NeighborSnapshot], from oldLo: Double, _ oldHi: Double,
@@ -709,7 +807,7 @@ struct LyricsEditorView: View {
                     .font(.callout)
             }
             .toggleStyle(.checkbox)
-            .help("When on, moving or resizing a lyric shortens and lengthens its neighbors so order is preserved. Overlaps that already exist at drag start are left alone. Hold ⌥ while dragging (or with the arrow keys) to stretch the rest of the song instead: every lyric before and after is rescaled to fit, keeping the first lyric's start and the last lyric's end in place.")
+            .help("When on, moving or resizing a lyric shortens and lengthens its neighbors so order is preserved. Overlaps that already exist at drag start are left alone. Hold ⌥ while dragging (or with the arrow keys) to stretch the rest of the song instead: every lyric before and after is rescaled to fit, keeping the first lyric's start and the last lyric's end in place. ⇧-click, ⌘-click or drag a box on empty timeline to select several lyrics and move them together.")
 
             Spacer()
 
@@ -753,7 +851,37 @@ struct LyricsEditorView: View {
     /// doesn't jump vertically as the playhead moves in and out of lyrics.
     @ViewBuilder
     private var selectedLyricPanel: some View {
-        if let id = model.selectedSegmentID,
+        if model.selectedSegmentIDs.count > 1 {
+            let selected = model.doc.segments.filter { model.selectedSegmentIDs.contains($0.id) }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    if let first = selected.first, let last = selected.last {
+                        Text("\(formatTime(first.start)) → \(formatTime(last.end))")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        model.deleteSelected()
+                    } label: {
+                        Image(systemName: "trash")
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Delete the selected lyrics")
+                }
+                Text("\(selected.count) lyrics selected")
+                    .font(.title3)
+                    .foregroundColor(.secondary)
+                Text("Drag any of them, or use the arrow keys, to move them together.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 80, alignment: .topLeading)
+            .background(Color.yellow.opacity(0.10))
+        } else if let id = model.selectedSegmentID,
            let idx = model.doc.segments.firstIndex(where: { $0.id == id }) {
             let seg = model.doc.segments[idx]
             VStack(alignment: .leading, spacing: 6) {
@@ -863,8 +991,9 @@ struct LyricsEditorView: View {
 
     // MARK: Key handling
 
-    /// Owns spacebar (play/pause) and left/right arrows (nudge selected
-    /// lyric by 0.1 s — or 1 s with Shift; ⌥ makes the nudge elastic). `AppDelegate`'s global monitor
+    /// Owns spacebar (play/pause), left/right arrows (nudge the selected
+    /// lyrics by 0.1 s — or 1 s with Shift; ⌥ makes the nudge elastic) and
+    /// ⌘A (select every lyric). `AppDelegate`'s global monitor
     /// checks `event.window?.identifier` and bails out for this window, so
     /// the playlist doesn't also fire.
     private func installKeyMonitor() {
@@ -879,6 +1008,10 @@ struct LyricsEditorView: View {
             }
             let shift = ev.modifierFlags.contains(.shift)
             let option = ev.modifierFlags.contains(.option)
+            if ev.modifierFlags.contains(.command), ev.charactersIgnoringModifiers == "a" {
+                model.selectAll()
+                return nil
+            }
             switch ev.keyCode {
             case 49: // spacebar
                 model.togglePlay()
@@ -955,6 +1088,11 @@ private struct TimelineView: View {
     private let laneHeight: CGFloat = 56
     private let laneGap: CGFloat = 4
     private let rectanglesTopPadding: CGFloat = 6
+
+    /// In-progress rubber band, in rectangle-row coordinates.
+    @State private var boxSelectRect: CGRect? = nil
+    /// Selection to add to while the band is dragged with ⇧ (empty otherwise).
+    @State private var boxSelectBase: Set<UUID>? = nil
 
     var body: some View {
         // Lane count and the resulting rectangle-row height depend only on
@@ -1146,14 +1284,16 @@ private struct TimelineView: View {
     ) -> some View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.06))
+                .contentShape(Rectangle())
+                .gesture(boxSelectGesture(pxPerSecond: pxPerSecond, lanes: lanes))
 
             ForEach(model.doc.segments) { seg in
                 let lane = lanes[seg.id] ?? 0
                 SegmentRectangle(
                     segment: seg,
-                    isSelected: model.selectedSegmentID == seg.id,
+                    isSelected: model.selectedSegmentIDs.contains(seg.id),
                     pxPerSecond: pxPerSecond,
-                    y: rectanglesTopPadding + CGFloat(lane) * (laneHeight + laneGap),
+                    y: laneY(lane),
                     height: laneHeight,
                     coordSpace: Self.coordSpaceName,
                     retainOrder: retainOrder,
@@ -1163,11 +1303,63 @@ private struct TimelineView: View {
                         // Paused rectangle-click changes selection but
                         // leaves the playhead alone; the next play/seek
                         // re-syncs via syncSelectionToPlayhead().
-                        model.selectedSegmentID = seg.id
+                        let mods = NSEvent.modifierFlags
+                        model.click(seg.id, shift: mods.contains(.shift), command: mods.contains(.command))
                     }
                 )
             }
+
+            if let box = boxSelectRect {
+                RoundedRectangle(cornerRadius: 2)
+                    .fill(Color.accentColor.opacity(0.12))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2)
+                            .strokeBorder(Color.accentColor.opacity(0.7), lineWidth: 1)
+                    )
+                    .frame(width: box.width, height: box.height)
+                    .offset(x: box.minX, y: box.minY)
+                    .allowsHitTesting(false)
+            }
         }
+    }
+
+    private func laneY(_ lane: Int) -> CGFloat {
+        rectanglesTopPadding + CGFloat(lane) * (laneHeight + laneGap)
+    }
+
+    /// Rubber-band selection on empty rectangle-row space. Every lyric
+    /// whose rectangle touches the band is selected; with ⇧ held the band
+    /// adds to the selection that existed when the drag began. A plain
+    /// click (no drag) on empty space clears the selection.
+    private func boxSelectGesture(pxPerSecond: CGFloat, lanes: [UUID: Int]) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+            .onChanged { v in
+                if boxSelectBase == nil {
+                    boxSelectBase = NSEvent.modifierFlags.contains(.shift) ? model.selectedSegmentIDs : []
+                }
+                let box = CGRect(x: min(v.startLocation.x, v.location.x),
+                                 y: min(v.startLocation.y, v.location.y),
+                                 width: abs(v.translation.width),
+                                 height: abs(v.translation.height))
+                guard box.width >= 2 || box.height >= 2 else { return }
+                boxSelectRect = box
+                var hits = boxSelectBase ?? []
+                for seg in model.doc.segments {
+                    let rect = CGRect(x: CGFloat(seg.start) * pxPerSecond,
+                                      y: laneY(lanes[seg.id] ?? 0),
+                                      width: max(8, CGFloat(seg.end - seg.start) * pxPerSecond),
+                                      height: laneHeight)
+                    if rect.intersects(box) { hits.insert(seg.id) }
+                }
+                if hits != model.selectedSegmentIDs { model.select(hits) }
+            }
+            .onEnded { v in
+                if boxSelectRect == nil, !NSEvent.modifierFlags.contains(.shift) {
+                    model.select(nil)
+                }
+                boxSelectRect = nil
+                boxSelectBase = nil
+            }
     }
 
     /// Greedy lane packing in *array order* so a single in-flight drag — which
@@ -1368,8 +1560,10 @@ private struct SegmentRectangle: View {
             .onChanged { val in
                 if !dragStarted {
                     dragStarted = true
-                    onSelect()
-                    model.beginDrag(segmentID: segment.id, retainOrder: retainOrder,
+                    // Dragging a lyric that's part of the selection moves the
+                    // whole selection; dragging any other lyric selects it alone.
+                    model.dragSelect(segment.id)
+                    model.beginDrag(segmentID: segment.id, kind: kind, retainOrder: retainOrder,
                                     elastic: NSEvent.modifierFlags.contains(.option))
                 }
                 let dt = Double(val.translation.width) / Double(pxPerSecond)
