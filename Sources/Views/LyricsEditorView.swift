@@ -274,6 +274,55 @@ final class LyricsEditorModel: ObservableObject {
                         start, end, doc.segments.count))
     }
 
+    /// Splits a pasted block of text into lyric lines: one per line break,
+    /// trimmed, with blank lines dropped (lyric sheets use them to separate
+    /// verses, and an empty lyric on the timeline is never what's wanted).
+    static func lyricLines(from text: String) -> [String] {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Adds one lyric per line, laid out back to back so every line gets an
+    /// equal share of `start...end`. Back-to-back lyrics count as
+    /// "connected" for retain-order drags, so tightening one line's edge
+    /// pulls its neighbor along. Selects the first new lyric. Returns false
+    /// (adding nothing) when there isn't room for at least 0.1 s per line.
+    @discardableResult
+    func addLines(_ lines: [String], from start: Double, to end: Double) -> Bool {
+        guard !lines.isEmpty else { return false }
+        let slot = (end - start) / Double(lines.count)
+        guard slot >= 0.1 else {
+            debugLog(String(format: "[LYRIC-EDIT] addLines skipped: %d lines don't fit in %.2f-%.2fs",
+                            lines.count, start, end))
+            return false
+        }
+        var added: [LyricSegment] = []
+        for (n, line) in lines.enumerated() {
+            let s = start + slot * Double(n)
+            // Last line ends exactly at `end` so float drift can't leave a gap.
+            let e = n == lines.count - 1 ? end : s + slot
+            added.append(LyricSegment(text: line, start: s, end: e))
+        }
+        doc.segments.append(contentsOf: added)
+        doc.segments.sort { $0.start < $1.start }
+        selectedSegmentID = added.first?.id
+        markDirty()
+        debugLog(String(format: "[LYRIC-EDIT] addLines: %d lines over %.2f-%.2fs (now %d segments, dirty=true)",
+                        lines.count, start, end, doc.segments.count))
+        return true
+    }
+
+    /// Whole-song entry: splits `text` into lines and lays them out from the
+    /// playhead up to the next existing lyric, or the end of the song when
+    /// there is none. Returns false if `text` has no lines or they don't fit.
+    @discardableResult
+    func addLinesAtPlayhead(_ text: String) -> Bool {
+        let start = currentTime
+        let end = doc.segments.first(where: { $0.start > start })?.start ?? duration
+        return addLines(Self.lyricLines(from: text), from: start, to: end)
+    }
+
     func deleteSelected() {
         guard let id = selectedSegmentID else { return }
         doc.segments.removeAll { $0.id == id }
@@ -281,9 +330,24 @@ final class LyricsEditorModel: ObservableObject {
         markDirty()
     }
 
+    /// Replaces a lyric's text. Pasting several lines into a single lyric
+    /// splits it: the lyric's own span up to the next lyric (or the end of
+    /// the song) is shared equally among the lines. If they don't fit the
+    /// text is stored as-is so nothing typed is lost.
     func updateSegmentText(id: UUID, text: String) {
         guard let i = doc.segments.firstIndex(where: { $0.id == id }) else { return }
         guard doc.segments[i].text != text else { return }
+        let lines = Self.lyricLines(from: text)
+        if lines.count > 1 {
+            let seg = doc.segments[i]
+            // `doc.segments` is kept sorted by start, so i+1 is the next lyric.
+            let end = i + 1 < doc.segments.count ? doc.segments[i + 1].start : duration
+            if end - seg.start >= 0.1 * Double(lines.count) {
+                doc.segments.remove(at: i)
+                addLines(lines, from: seg.start, to: end)
+                return
+            }
+        }
         doc.segments[i].text = text
         markDirty()
     }
@@ -521,6 +585,7 @@ struct LyricsEditorView: View {
     private var snapMode: SnapMode { SnapMode(rawValue: snapModeRaw) ?? .measure }
 
     @State private var keyMonitor: Any?
+    @State private var showingAddLyrics = false
 
     init(filePath: String, doc: LyricsDocument, beats: [Double], title: String,
          onClose: @escaping () -> Void) {
@@ -551,6 +616,10 @@ struct LyricsEditorView: View {
                 .padding(.bottom, 10)
         }
         .preferredColorScheme(darkMode ? .dark : .light)
+        .sheet(isPresented: $showingAddLyrics) {
+            AddLyricsSheet(onAdd: { model.addLinesAtPlayhead($0) })
+                .preferredColorScheme(darkMode ? .dark : .light)
+        }
         .onAppear { installKeyMonitor() }
         .onDisappear {
             removeKeyMonitor()
@@ -566,6 +635,11 @@ struct LyricsEditorView: View {
                 Label("Add Lyric", systemImage: "plus")
             }
             .help("Add a new lyric line starting at the playhead")
+
+            Button(action: { showingAddLyrics = true }) {
+                Label("Add Lyrics…", systemImage: "text.badge.plus")
+            }
+            .help("Paste a whole song. Each line becomes its own lyric, laid out from the playhead to the next lyric or the end of the song.")
 
             Toggle(isOn: $retainOrder) {
                 Text("Retain lyric order")
@@ -1240,6 +1314,67 @@ private struct SegmentRectangle: View {
                 dragStarted = false
                 model.endDrag()
             }
+    }
+}
+
+// MARK: - Add lyrics sheet
+
+/// Whole-song entry. The text editor gets focus on appear so the window's
+/// key monitors see an `NSTextView` first responder and leave spacebar,
+/// arrows and ⌘V alone. Return inserts a line break here, so the Add
+/// button is ⌘↩ rather than the default action.
+private struct AddLyricsSheet: View {
+    /// Returns false when the lines don't fit after the playhead; the
+    /// sheet then stays open with an explanation instead of dismissing.
+    let onAdd: (String) -> Bool
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+    @State private var noRoom = false
+    @FocusState private var focused: Bool
+
+    private var lineCount: Int { LyricsEditorModel.lyricLines(from: text).count }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Add Lyrics")
+                .font(.headline)
+            Text("Paste or type the whole song, one lyric per line. The lines are laid out back to back from the playhead to the next lyric (or the end of the song). Blank lines are skipped.")
+                .font(.callout)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $text)
+                .font(.body)
+                .focused($focused)
+                .frame(minWidth: 460, minHeight: 280)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .strokeBorder(Color.secondary.opacity(0.3))
+                )
+                .onChange(of: text) { _, _ in noRoom = false }
+            HStack(spacing: 12) {
+                Text(lineCount == 1 ? "1 lyric" : "\(lineCount) lyrics")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                if noRoom {
+                    Text("Not enough room after the playhead for that many lyrics.")
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(lineCount == 1 ? "Add 1 Lyric" : "Add \(lineCount) Lyrics") {
+                    if onAdd(text) { dismiss() } else { noRoom = true }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(lineCount == 0)
+                .help("Add the lyrics (⌘↩)")
+            }
+        }
+        .padding(16)
+        .onAppear { DispatchQueue.main.async { focused = true } }
     }
 }
 
