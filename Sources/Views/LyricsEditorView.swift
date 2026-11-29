@@ -117,6 +117,13 @@ final class LyricsEditorModel: ObservableObject {
         let retainOrder: Bool
         let prev: NeighborSnapshot?
         let next: NeighborSnapshot?
+        /// Elastic (⌥) drags ignore the neighbor rules above and instead
+        /// rescale every lyric before / after the dragged one so the first
+        /// lyric's start and the last lyric's end stay put. These are the
+        /// time-ordered snapshots those rescales are computed from.
+        let elastic: Bool
+        let leaders: [NeighborSnapshot]
+        let followers: [NeighborSnapshot]
     }
     private struct NeighborSnapshot {
         let id: UUID
@@ -355,22 +362,13 @@ final class LyricsEditorModel: ObservableObject {
     /// Shift the whole [start, end] of the selected lyric by `delta` seconds,
     /// preserving duration. Used by left/right arrow keys. Retain-order is
     /// honored when enabled — neighbors can be pushed / pulled in the same
-    /// way as a drag.
-    func nudgeSelected(by delta: Double, retainOrder: Bool) {
+    /// way as a drag — and `elastic` (⌥) rescales the rest of the song the
+    /// way an ⌥-drag does.
+    func nudgeSelected(by delta: Double, retainOrder: Bool, elastic: Bool = false) {
         guard let id = selectedSegmentID,
-              let i = doc.segments.firstIndex(where: { $0.id == id }) else { return }
-        beginDrag(segmentID: id, retainOrder: retainOrder)
-        let ctx = dragContext!
-        let dur = ctx.originalEnd - ctx.originalStart
-        let targetStart = ctx.originalStart + delta
-        let (ns, ne) = clampAndPush(kind: .move,
-                                    desiredStart: targetStart,
-                                    desiredEnd: targetStart + dur,
-                                    duration: dur,
-                                    ctx: ctx)
-        doc.segments[i].start = ns
-        doc.segments[i].end = ne
-        applyNeighborPush(ns: ns, ne: ne, ctx: ctx)
+              doc.segments.contains(where: { $0.id == id }) else { return }
+        beginDrag(segmentID: id, retainOrder: retainOrder, elastic: elastic)
+        updateDrag(kind: .move, translationSeconds: delta, snapMode: .off)
         endDrag()
     }
 
@@ -379,9 +377,13 @@ final class LyricsEditorModel: ObservableObject {
     /// Called by a segment-rectangle gesture on first onChanged. Captures
     /// neighbor state and settings for the drag so subsequent moves can push
     /// neighbors relative to where they started.
-    func beginDrag(segmentID id: UUID, retainOrder: Bool) {
+    func beginDrag(segmentID id: UUID, retainOrder: Bool, elastic: Bool = false) {
         guard let i = doc.segments.firstIndex(where: { $0.id == id }) else { return }
         let seg = doc.segments[i]
+
+        func snapshot(_ s: LyricSegment) -> NeighborSnapshot {
+            NeighborSnapshot(id: s.id, originalStart: s.start, originalEnd: s.end, connected: true)
+        }
 
         // Neighbors in time order. `doc.segments` is sorted-by-start after
         // the last commit, so adjacent indices are the right place to look.
@@ -410,7 +412,10 @@ final class LyricsEditorModel: ObservableObject {
             originalEnd: seg.end,
             retainOrder: retainOrder,
             prev: prev,
-            next: next
+            next: next,
+            elastic: elastic,
+            leaders: elastic ? doc.segments[..<i].map(snapshot) : [],
+            followers: elastic ? doc.segments[(i + 1)...].map(snapshot) : []
         )
     }
 
@@ -451,6 +456,12 @@ final class LyricsEditorModel: ObservableObject {
             desiredEnd = snap(desiredEnd, mode: snapMode)
         }
 
+        if ctx.elastic {
+            applyElastic(kind: kind, desiredStart: desiredStart, desiredEnd: desiredEnd,
+                         duration: dur, index: i, ctx: ctx)
+            return
+        }
+
         let (ns, ne) = clampAndPush(kind: kind,
                                     desiredStart: desiredStart,
                                     desiredEnd: desiredEnd,
@@ -460,6 +471,58 @@ final class LyricsEditorModel: ObservableObject {
         doc.segments[i].start = ns
         doc.segments[i].end = ne
         applyNeighborPush(ns: ns, ne: ne, ctx: ctx)
+    }
+
+    // MARK: - Elastic (⌥) drags
+
+    /// Minimum length any lyric is allowed to be squeezed to, in seconds.
+    private static let minLyricLength = 0.1
+
+    /// ⌥-drag: move (or resize) the dragged lyric, then rescale the lyrics
+    /// before it to fit between the first lyric's original start and the
+    /// new start, and the lyrics after it to fit between the new end and
+    /// the last lyric's original end. Gaps and lengths on each side keep
+    /// their proportions, so a 45 s intro shortens every later line a little
+    /// rather than crushing the next few to nothing. With no lyrics on a
+    /// side, that side is bounded by the song itself. The dragged lyric is
+    /// clamped so every lyric on each side keeps `minLyricLength`.
+    private func applyElastic(kind: LyricsDragKind,
+                              desiredStart: Double, desiredEnd: Double,
+                              duration dur: Double, index i: Int, ctx: DragContext) {
+        let minLen = Self.minLyricLength
+        let headAnchor = ctx.leaders.first?.originalStart ?? 0
+        let tailAnchor = ctx.followers.last?.originalEnd ?? duration
+        let minStart = headAnchor + minLen * Double(ctx.leaders.count)
+        let maxEnd = tailAnchor - minLen * Double(ctx.followers.count)
+
+        var ns = desiredStart
+        var ne = desiredEnd
+        switch kind {
+        case .move:
+            ns = max(minStart, min(maxEnd - dur, ns))
+            ne = ns + dur
+        case .leftEdge:
+            ns = max(minStart, min(ne - minLen, ns))
+        case .rightEdge:
+            ne = min(maxEnd, max(ns + minLen, ne))
+        }
+        doc.segments[i].start = ns
+        doc.segments[i].end = ne
+
+        // Map each side's original span onto its new span, linearly.
+        func rescale(_ side: [NeighborSnapshot], from oldLo: Double, _ oldHi: Double,
+                     to newLo: Double, _ newHi: Double) {
+            guard !side.isEmpty else { return }
+            let oldSpan = oldHi - oldLo
+            let scale = oldSpan > 0 ? (newHi - newLo) / oldSpan : 1
+            for snap in side {
+                guard let k = doc.segments.firstIndex(where: { $0.id == snap.id }) else { continue }
+                doc.segments[k].start = newLo + (snap.originalStart - oldLo) * scale
+                doc.segments[k].end = newLo + (snap.originalEnd - oldLo) * scale
+            }
+        }
+        rescale(ctx.leaders, from: headAnchor, ctx.originalStart, to: headAnchor, ns)
+        rescale(ctx.followers, from: ctx.originalEnd, tailAnchor, to: ne, tailAnchor)
     }
 
     func endDrag() {
@@ -646,7 +709,7 @@ struct LyricsEditorView: View {
                     .font(.callout)
             }
             .toggleStyle(.checkbox)
-            .help("When on, moving or resizing a lyric shortens and lengthens its neighbors so order is preserved. Overlaps that already exist at drag start are left alone.")
+            .help("When on, moving or resizing a lyric shortens and lengthens its neighbors so order is preserved. Overlaps that already exist at drag start are left alone. Hold ⌥ while dragging (or with the arrow keys) to stretch the rest of the song instead: every lyric before and after is rescaled to fit, keeping the first lyric's start and the last lyric's end in place.")
 
             Spacer()
 
@@ -801,7 +864,7 @@ struct LyricsEditorView: View {
     // MARK: Key handling
 
     /// Owns spacebar (play/pause) and left/right arrows (nudge selected
-    /// lyric by 0.1 s — or 1 s with Shift). `AppDelegate`'s global monitor
+    /// lyric by 0.1 s — or 1 s with Shift; ⌥ makes the nudge elastic). `AppDelegate`'s global monitor
     /// checks `event.window?.identifier` and bails out for this window, so
     /// the playlist doesn't also fire.
     private func installKeyMonitor() {
@@ -815,15 +878,16 @@ struct LyricsEditorView: View {
                 return ev
             }
             let shift = ev.modifierFlags.contains(.shift)
+            let option = ev.modifierFlags.contains(.option)
             switch ev.keyCode {
             case 49: // spacebar
                 model.togglePlay()
                 return nil
             case 123: // left arrow
-                model.nudgeSelected(by: shift ? -1.0 : -0.1, retainOrder: retainOrder)
+                model.nudgeSelected(by: shift ? -1.0 : -0.1, retainOrder: retainOrder, elastic: option)
                 return nil
             case 124: // right arrow
-                model.nudgeSelected(by: shift ? 1.0 : 0.1, retainOrder: retainOrder)
+                model.nudgeSelected(by: shift ? 1.0 : 0.1, retainOrder: retainOrder, elastic: option)
                 return nil
             default:
                 return ev
@@ -1305,7 +1369,8 @@ private struct SegmentRectangle: View {
                 if !dragStarted {
                     dragStarted = true
                     onSelect()
-                    model.beginDrag(segmentID: segment.id, retainOrder: retainOrder)
+                    model.beginDrag(segmentID: segment.id, retainOrder: retainOrder,
+                                    elastic: NSEvent.modifierFlags.contains(.option))
                 }
                 let dt = Double(val.translation.width) / Double(pxPerSecond)
                 model.updateDrag(kind: kind, translationSeconds: dt, snapMode: snapMode)
@@ -1339,7 +1404,7 @@ private struct AddLyricsSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Add Lyrics")
                 .font(.headline)
-            Text("Paste or type the whole song, one lyric per line. The lines are laid out back to back from the playhead to the next lyric (or the end of the song). Blank lines are skipped.")
+            Text("Paste or type the whole song, one lyric per line. The lines are laid out back to back from the playhead to the next lyric (or the end of the song). Blank lines are skipped. Afterwards, ⌥-drag a lyric to stretch the rest of the song to fit around it.")
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
