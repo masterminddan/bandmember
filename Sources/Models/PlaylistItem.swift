@@ -154,6 +154,10 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     /// when this item is triggered, showing timed lyrics from any track in
     /// the auto-follow chain.
     var showLyrics: Bool = false
+    /// When true, the lyrics presenter opens on every connected display
+    /// instead of only `targetDisplayIndex`. Video still uses the single
+    /// target display.
+    var lyricsOnAllDisplays: Bool = false
 
     /// Session-only playhead start position (seconds). Not saved to JSON.
     var startPosition: Double = 0.0
@@ -166,6 +170,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, name, filePath, mediaType, targetDisplayIndex, autoFollow
         case masterVolume, leftVolume, rightVolume, colorTag, outputRouting, showLyrics
+        case lyricsOnAllDisplays
         case limiterEnabled, limiterBoostDB
         case groupID, isGroupHeader, isEnabled, relativePath
         case dividerRole
@@ -231,6 +236,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
             && lhs.dividerRole == rhs.dividerRole
             && lhs.outputRouting == rhs.outputRouting
             && lhs.showLyrics == rhs.showLyrics
+            && lhs.lyricsOnAllDisplays == rhs.lyricsOnAllDisplays
             && lhs.limiterEnabled == rhs.limiterEnabled
             && lhs.limiterBoostDB == rhs.limiterBoostDB
     }
@@ -264,6 +270,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
         outputRouting = try c.decodeIfPresent(OutputRouting.self, forKey: .outputRouting)
             ?? .defaultRouting
         showLyrics = try c.decodeIfPresent(Bool.self, forKey: .showLyrics) ?? false
+        lyricsOnAllDisplays = try c.decodeIfPresent(Bool.self, forKey: .lyricsOnAllDisplays) ?? false
         limiterEnabled = try c.decodeIfPresent(Bool.self, forKey: .limiterEnabled) ?? false
         limiterBoostDB = try c.decodeIfPresent(Float.self, forKey: .limiterBoostDB)
             ?? PlaylistItem.defaultLimiterBoostDB
@@ -291,6 +298,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
         if dividerRole != .none { try c.encode(dividerRole, forKey: .dividerRole) }
         try c.encode(outputRouting, forKey: .outputRouting)
         try c.encode(showLyrics, forKey: .showLyrics)
+        if lyricsOnAllDisplays { try c.encode(true, forKey: .lyricsOnAllDisplays) }
         try c.encode(limiterEnabled, forKey: .limiterEnabled)
         try c.encode(limiterBoostDB, forKey: .limiterBoostDB)
     }

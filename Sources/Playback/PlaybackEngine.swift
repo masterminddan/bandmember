@@ -377,7 +377,9 @@ class PlaybackEngine: ObservableObject {
             LyricsPresenter.show(
                 item: owner,
                 lyrics: hit.doc,
-                screenIndex: owner.targetDisplayIndex,
+                screenIndices: owner.lyricsOnAllDisplays
+                    ? Array(NSScreen.screens.indices)
+                    : [owner.targetDisplayIndex],
                 engine: self
             )
         }

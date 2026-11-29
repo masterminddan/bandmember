@@ -3,8 +3,8 @@ import AppKit
 import Combine
 
 /// Fullscreen karaoke-style lyric display. Creates a borderless black window
-/// on the requested screen and renders the current line large + next line
-/// smaller. Driven by a timer that polls the `PlaybackEngine` for the current
+/// on each requested screen (all of them sharing one state and timer) and
+/// renders the current line large + next line smaller. Driven by a timer that polls the `PlaybackEngine` for the current
 /// playhead. Highlighting is line-level (not word-level) — hand-edited lyrics
 /// routinely change word counts, which would make any stored per-word timings
 /// stale and wrong.
@@ -12,53 +12,38 @@ final class LyricsPresenter {
     private struct Session {
         let itemID: UUID
         let doc: LyricsDocument
-        let window: NSWindow
+        let windows: [NSWindow]
         let state: PresenterState
         let timer: Timer
     }
 
     private static var sessions: [UUID: Session] = [:]
 
-    /// Opens a presenter for the given item on `screenIndex`.
+    /// Opens a presenter for the given item on every screen in
+    /// `screenIndices` that is connected. Unavailable indices are logged
+    /// and skipped; with none available nothing opens.
     static func show(
         item: PlaylistItem,
         lyrics: LyricsDocument,
-        screenIndex: Int,
+        screenIndices: [Int],
         engine: PlaybackEngine
     ) {
         // Clean up any prior session for this item.
         hide(itemID: item.id)
 
         let screens = NSScreen.screens
-        guard screenIndex >= 0, screenIndex < screens.count else {
-            debugLog("LyricsPresenter: screen index \(screenIndex) unavailable")
-            return
-        }
-        let screen = screens[screenIndex]
-
         let state = PresenterState()
         state.setDocument(lyrics)
-        let hosting = NSHostingView(rootView: LyricsDisplayView(state: state))
 
-        let window = NSWindow(
-            contentRect: screen.frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false,
-            screen: screen
-        )
-        window.level = .screenSaver
-        window.backgroundColor = .black
-        window.isReleasedWhenClosed = false
-        window.hasShadow = false
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.contentView = hosting
-        // Overlay that hides the mouse pointer while it's over the lyrics.
-        let cursorHider = CursorHidingView(frame: hosting.bounds)
-        cursorHider.autoresizingMask = [.width, .height]
-        hosting.addSubview(cursorHider)
-        window.setFrame(screen.frame, display: true)
-        window.orderFrontRegardless()
+        var windows: [NSWindow] = []
+        for screenIndex in Set(screenIndices).sorted() {
+            guard screenIndex >= 0, screenIndex < screens.count else {
+                debugLog("LyricsPresenter: screen index \(screenIndex) unavailable")
+                continue
+            }
+            windows.append(makeWindow(on: screens[screenIndex], state: state))
+        }
+        guard !windows.isEmpty else { return }
 
         var lastLoggedBucket: Int = -2
         let timerStart = Date()
@@ -101,16 +86,45 @@ final class LyricsPresenter {
         RunLoop.main.add(timer, forMode: .common)
 
         sessions[item.id] = Session(itemID: item.id, doc: lyrics,
-                                    window: window, state: state, timer: timer)
-        debugLog("LyricsPresenter: opened for \(item.name) on display \(screenIndex)")
+                                    windows: windows, state: state, timer: timer)
+        let shown = Set(screenIndices).sorted().filter { $0 >= 0 && $0 < screens.count }
+        debugLog("LyricsPresenter: opened for \(item.name) on display(s) \(shown)")
+    }
+
+    /// A borderless black fullscreen window on `screen` whose view follows
+    /// the shared `state`, so every display shows the same line at once.
+    private static func makeWindow(on screen: NSScreen, state: PresenterState) -> NSWindow {
+        let hosting = NSHostingView(rootView: LyricsDisplayView(state: state))
+        let window = NSWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false,
+            screen: screen
+        )
+        window.level = .screenSaver
+        window.backgroundColor = .black
+        window.isReleasedWhenClosed = false
+        window.hasShadow = false
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        window.contentView = hosting
+        // Overlay that hides the mouse pointer while it's over the lyrics.
+        let cursorHider = CursorHidingView(frame: hosting.bounds)
+        cursorHider.autoresizingMask = [.width, .height]
+        hosting.addSubview(cursorHider)
+        window.setFrame(screen.frame, display: true)
+        window.orderFrontRegardless()
+        return window
     }
 
     /// Closes the presenter for a specific item, if one is open.
     static func hide(itemID: UUID) {
         guard let session = sessions.removeValue(forKey: itemID) else { return }
         session.timer.invalidate()
-        session.window.orderOut(nil)
-        session.window.close()
+        for window in session.windows {
+            window.orderOut(nil)
+            window.close()
+        }
         debugLog("LyricsTimer: stopped for item \(itemID)")
     }
 

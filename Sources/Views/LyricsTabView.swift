@@ -204,6 +204,8 @@ struct LyricsTabView: View {
     /// transcribing. The toggle and target picker are no-ops when the
     /// item's auto-follow chain has no lyrics, so it's safe to show
     /// unconditionally.
+    private static let allDisplaysTag = 2
+
     private var presenterControls: some View {
         VStack(alignment: .leading, spacing: 8) {
             Toggle(isOn: Binding(
@@ -216,7 +218,7 @@ struct LyricsTabView: View {
             )) {
                 VStack(alignment: .leading) {
                     Text("Display lyrics when triggered")
-                    Text("Opens a fullscreen lyric window on the target display when this item is played.")
+                    Text("Opens a fullscreen lyric window on the target display (or every display) when this item is played.")
                         .font(.caption).foregroundColor(.secondary)
                 }
             }
@@ -224,20 +226,33 @@ struct LyricsTabView: View {
             HStack {
                 Text("Target Display").font(.caption).foregroundColor(.secondary)
                 Spacer()
+                // Tag 2 is "every display": it sets `lyricsOnAllDisplays`
+                // and leaves `targetDisplayIndex` alone, so switching back
+                // to a single display restores the previous choice.
                 Picker("Display", selection: Binding(
-                    get: { item?.targetDisplayIndex ?? 0 },
+                    get: {
+                        guard let item else { return 0 }
+                        return item.lyricsOnAllDisplays ? Self.allDisplaysTag : item.targetDisplayIndex
+                    },
                     set: { newValue in
                         guard itemIndex < store.items.count else { return }
                         store.pushUndo()
-                        store.items[itemIndex].targetDisplayIndex = newValue
+                        if newValue == Self.allDisplaysTag {
+                            store.items[itemIndex].lyricsOnAllDisplays = true
+                        } else {
+                            store.items[itemIndex].lyricsOnAllDisplays = false
+                            store.items[itemIndex].targetDisplayIndex = newValue
+                        }
                     }
                 )) {
                     Text("Main Display").tag(0)
                     Text("2nd Display").tag(1)
+                    Text("Both Displays").tag(Self.allDisplaysTag)
                 }
                 .labelsHidden()
             }
-            if (item?.targetDisplayIndex ?? 0) == 1 && NSScreen.screens.count < 2 {
+            if (item?.targetDisplayIndex ?? 0) == 1 && !(item?.lyricsOnAllDisplays ?? false)
+                && NSScreen.screens.count < 2 {
                 Text("2nd display not connected — lyrics will not be shown")
                     .font(.caption2).foregroundColor(.orange)
             }
