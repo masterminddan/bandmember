@@ -15,7 +15,7 @@ struct ItemInspectorView: View {
         SnapMode(rawValue: snapModeRaw) ?? .measure
     }
 
-    private enum InspectorTab: String, CaseIterable { case track, lyrics
+    private enum InspectorTab: String, CaseIterable { case track, lyrics, notes
         var label: String { rawValue.capitalized }
     }
     private var inspectorTab: InspectorTab {
@@ -379,6 +379,8 @@ struct ItemInspectorView: View {
                         trackTabBody(for: index, id: id)
                     case .lyrics:
                         LyricsTabView(itemIndex: index, itemID: id)
+                    case .notes:
+                        NotesTabView(itemIndex: index, itemID: id)
                     }
                 }
             }

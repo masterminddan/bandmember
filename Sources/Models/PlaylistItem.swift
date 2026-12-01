@@ -158,6 +158,8 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     /// instead of only `targetDisplayIndex`. Video still uses the single
     /// target display.
     var lyricsOnAllDisplays: Bool = false
+    /// Free-form notes shown in the inspector's Notes tab.
+    var notes: String = ""
 
     /// Session-only playhead start position (seconds). Not saved to JSON.
     var startPosition: Double = 0.0
@@ -170,7 +172,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, name, filePath, mediaType, targetDisplayIndex, autoFollow
         case masterVolume, leftVolume, rightVolume, colorTag, outputRouting, showLyrics
-        case lyricsOnAllDisplays
+        case lyricsOnAllDisplays, notes
         case limiterEnabled, limiterBoostDB
         case groupID, isGroupHeader, isEnabled, relativePath
         case dividerRole
@@ -237,6 +239,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
             && lhs.outputRouting == rhs.outputRouting
             && lhs.showLyrics == rhs.showLyrics
             && lhs.lyricsOnAllDisplays == rhs.lyricsOnAllDisplays
+            && lhs.notes == rhs.notes
             && lhs.limiterEnabled == rhs.limiterEnabled
             && lhs.limiterBoostDB == rhs.limiterBoostDB
     }
@@ -271,6 +274,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
             ?? .defaultRouting
         showLyrics = try c.decodeIfPresent(Bool.self, forKey: .showLyrics) ?? false
         lyricsOnAllDisplays = try c.decodeIfPresent(Bool.self, forKey: .lyricsOnAllDisplays) ?? false
+        notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         limiterEnabled = try c.decodeIfPresent(Bool.self, forKey: .limiterEnabled) ?? false
         limiterBoostDB = try c.decodeIfPresent(Float.self, forKey: .limiterBoostDB)
             ?? PlaylistItem.defaultLimiterBoostDB
@@ -299,6 +303,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
         try c.encode(outputRouting, forKey: .outputRouting)
         try c.encode(showLyrics, forKey: .showLyrics)
         if lyricsOnAllDisplays { try c.encode(true, forKey: .lyricsOnAllDisplays) }
+        if !notes.isEmpty { try c.encode(notes, forKey: .notes) }
         try c.encode(limiterEnabled, forKey: .limiterEnabled)
         try c.encode(limiterBoostDB, forKey: .limiterBoostDB)
     }
