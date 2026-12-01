@@ -47,7 +47,7 @@ struct NotesTabView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding()
         // One undo step per editing session, matching the name field.
-        .onChange(of: focused) { isFocused in
+        .onChange(of: focused) { _, isFocused in
             if isFocused { store.pushUndo() }
         }
     }
