@@ -8,6 +8,7 @@ struct ItemInspectorView: View {
     @ObservedObject private var busStore = OutputBusStore.shared
     @ObservedObject private var audioOut = AudioOutputManager.shared
     @State private var showMappingEditor = false
+    @StateObject private var clipExporter = ClipExporter()
     @AppStorage("snapMode") private var snapModeRaw: String = SnapMode.measure.rawValue
     @AppStorage("inspectorTab") private var inspectorTabRaw: String = "track"
 
@@ -395,6 +396,72 @@ struct ItemInspectorView: View {
         return item.limiterBoostDB
     }
 
+    /// Button that writes the audio between the start and end markers to an
+    /// MP3 the user picks a location for.
+    private func exportClipRow(for index: Int) -> some View {
+        let item = store.items[safe: index]
+        let hasEnd = (item?.endPosition ?? 0) > (item?.startPosition ?? 0)
+        return HStack(spacing: 8) {
+            Button {
+                exportClip(for: index)
+            } label: {
+                Label("Export MP3…", systemImage: "square.and.arrow.up")
+            }
+            .disabled(clipExporter.isRunning || item?.fileExists != true)
+            .help(hasEnd
+                  ? "Save the audio between the start and end markers as an MP3"
+                  : "Save the audio from the start marker to the end of the file as an MP3")
+            if clipExporter.isRunning {
+                ProgressView().scaleEffect(0.5).frame(width: 14, height: 14)
+                Text("Exporting…").font(.caption).foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private func exportClip(for index: Int) {
+        guard let item = store.items[safe: index], item.fileExists else { return }
+        guard ClipExporter.encoderPath() != nil else {
+            let alert = NSAlert()
+            alert.messageText = "No MP3 encoder found"
+            alert.informativeText = ClipExporter.Failure.noEncoder.localizedDescription
+            alert.runModal()
+            return
+        }
+        let start = item.startPosition
+        let end = item.endPosition.flatMap { $0 > start ? $0 : nil }
+        let trimmed = start > 0 || end != nil
+
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.mp3]
+        panel.nameFieldStringValue = trimmed ? "\(item.name) clip.mp3" : "\(item.name).mp3"
+        panel.message = trimmed
+            ? String(format: "Exports %@ from %@ to %@.", item.name,
+                     formatTime(start), end.map(formatTime) ?? "the end")
+            : "Exports the whole of \(item.name)."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        clipExporter.export(source: URL(fileURLWithPath: item.filePath),
+                            start: start, end: end, title: item.name, to: url) { result in
+            switch result {
+            case .success:
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            case .failure(let error):
+                let alert = NSAlert()
+                alert.messageText = "Export failed"
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+
+    /// Same m:ss.ff format the waveform's marker labels use.
+    private func formatTime(_ seconds: Double) -> String {
+        let mins = Int(seconds) / 60
+        let secs = seconds - Double(mins * 60)
+        return String(format: "%d:%05.2f", mins, secs)
+    }
+
     private func nameField(for index: Int) -> some View {
         TextField("Name", text: Binding(
             get: { store.items[safe: index]?.name ?? "" },
@@ -563,6 +630,10 @@ struct ItemInspectorView: View {
                 )
 
                 tempoLabel(for: id)
+
+                if store.items[safe: index]?.mediaType == .audio {
+                    exportClipRow(for: index)
+                }
 
                 // Target display (video only — audio uses this field via Lyrics tab)
                 if store.items[safe: index]?.mediaType == .video {
