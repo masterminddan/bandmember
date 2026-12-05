@@ -178,6 +178,10 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
         case dividerRole
     }
 
+    /// Top of the Master volume slider (1000%). Quiet stems need far more
+    /// than the 400% Left/Right allow; the per-cue limiter keeps the result
+    /// at full scale.
+    static let maxMasterVolume: Float = 10
     static let defaultLimiterBoostDB: Float = 12
     static let limiterBoostRangeDB: ClosedRange<Float> = 0...30
 

@@ -147,7 +147,8 @@ struct ItemInspectorView: View {
                 // Volume (applies to all selected)
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Volume").font(.headline)
-                    multiVolumeSlider(label: "Master", keyPath: \.masterVolume)
+                    multiVolumeSlider(label: "Master", keyPath: \.masterVolume,
+                                      maxValue: PlaylistItem.maxMasterVolume)
                     multiVolumeSlider(label: "Left",   keyPath: \.leftVolume)
                     multiVolumeSlider(label: "Right",  keyPath: \.rightVolume)
                 }
@@ -187,7 +188,8 @@ struct ItemInspectorView: View {
     @ViewBuilder
     private func multiVolumeSlider(
         label: String,
-        keyPath: WritableKeyPath<PlaylistItem, Float>
+        keyPath: WritableKeyPath<PlaylistItem, Float>,
+        maxValue: Float = 4.0
     ) -> some View {
         let common = multiSelectVolume(keyPath)
         VolumeSlider(
@@ -198,6 +200,7 @@ struct ItemInspectorView: View {
                     applyToSelection { $0[keyPath: keyPath] = newVal }
                 }
             ),
+            maxValue: maxValue,
             onEditStart: { store.pushUndo() },
             mixedLabel: common == nil ? "Mixed" : nil
         )
@@ -408,9 +411,10 @@ struct ItemInspectorView: View {
                 Label("Export MP3…", systemImage: "square.and.arrow.up")
             }
             .disabled(clipExporter.isRunning || item?.fileExists != true)
-            .help(hasEnd
-                  ? "Save the audio between the start and end markers as an MP3"
-                  : "Save the audio from the start marker to the end of the file as an MP3")
+            .help((hasEnd
+                   ? "Save the audio between the start and end markers as an MP3"
+                   : "Save the audio from the start marker to the end of the file as an MP3")
+                  + ", at this track's volume and limiter settings")
             if clipExporter.isRunning {
                 ProgressView().scaleEffect(0.5).frame(width: 14, height: 14)
                 Text("Exporting…").font(.caption).foregroundColor(.secondary)
@@ -441,7 +445,8 @@ struct ItemInspectorView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         clipExporter.export(source: URL(fileURLWithPath: item.filePath),
-                            start: start, end: end, title: item.name, to: url) { result in
+                            start: start, end: end, title: item.name,
+                            mix: ClipExporter.Mix(item: item), to: url) { result in
             switch result {
             case .success:
                 NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -669,7 +674,7 @@ struct ItemInspectorView: View {
                             store.items[index].masterVolume = newValue
                             playbackEngine.updateVolume(for: store.items[index])
                         }
-                    ), onEditStart: { store.pushUndo() })
+                    ), maxValue: PlaylistItem.maxMasterVolume, onEditStart: { store.pushUndo() })
                     VolumeSlider(label: "Left", value: Binding(
                         get: { store.items[safe: index]?.leftVolume ?? 1.0 },
                         set: { newValue in
