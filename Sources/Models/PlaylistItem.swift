@@ -160,6 +160,9 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     var lyricsOnAllDisplays: Bool = false
     /// Free-form notes shown in the inspector's Notes tab.
     var notes: String = ""
+    /// Tempo multiplier for playback (1 = as recorded). Pitch is kept. Set
+    /// on a group header it applies to every track in the group.
+    var playbackRate: Double = 1
 
     /// Session-only playhead start position (seconds). Not saved to JSON.
     var startPosition: Double = 0.0
@@ -172,7 +175,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     enum CodingKeys: String, CodingKey {
         case id, name, filePath, mediaType, targetDisplayIndex, autoFollow
         case masterVolume, leftVolume, rightVolume, colorTag, outputRouting, showLyrics
-        case lyricsOnAllDisplays, notes
+        case lyricsOnAllDisplays, notes, playbackRate
         case limiterEnabled, limiterBoostDB
         case groupID, isGroupHeader, isEnabled, relativePath
         case dividerRole
@@ -182,6 +185,8 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
     /// than the 400% Left/Right allow; the per-cue limiter keeps the result
     /// at full scale.
     static let maxMasterVolume: Float = 10
+    /// Range of the Tempo slider: a quarter slower to a quarter faster.
+    static let playbackRateRange: ClosedRange<Double> = 0.75...1.25
     static let defaultLimiterBoostDB: Float = 12
     static let limiterBoostRangeDB: ClosedRange<Float> = 0...30
 
@@ -244,6 +249,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
             && lhs.showLyrics == rhs.showLyrics
             && lhs.lyricsOnAllDisplays == rhs.lyricsOnAllDisplays
             && lhs.notes == rhs.notes
+            && lhs.playbackRate == rhs.playbackRate
             && lhs.limiterEnabled == rhs.limiterEnabled
             && lhs.limiterBoostDB == rhs.limiterBoostDB
     }
@@ -279,6 +285,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
         showLyrics = try c.decodeIfPresent(Bool.self, forKey: .showLyrics) ?? false
         lyricsOnAllDisplays = try c.decodeIfPresent(Bool.self, forKey: .lyricsOnAllDisplays) ?? false
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        playbackRate = try c.decodeIfPresent(Double.self, forKey: .playbackRate) ?? 1
         limiterEnabled = try c.decodeIfPresent(Bool.self, forKey: .limiterEnabled) ?? false
         limiterBoostDB = try c.decodeIfPresent(Float.self, forKey: .limiterBoostDB)
             ?? PlaylistItem.defaultLimiterBoostDB
@@ -308,6 +315,7 @@ struct PlaylistItem: Identifiable, Codable, Hashable {
         try c.encode(showLyrics, forKey: .showLyrics)
         if lyricsOnAllDisplays { try c.encode(true, forKey: .lyricsOnAllDisplays) }
         if !notes.isEmpty { try c.encode(notes, forKey: .notes) }
+        if playbackRate != 1 { try c.encode(playbackRate, forKey: .playbackRate) }
         try c.encode(limiterEnabled, forKey: .limiterEnabled)
         try c.encode(limiterBoostDB, forKey: .limiterBoostDB)
     }

@@ -20,6 +20,9 @@ class PlaybackEngine: ObservableObject {
 
     struct AudioCue {
         let playerNode: AVAudioPlayerNode
+        /// Pitch-preserving tempo stage, present only when the cue was
+        /// started at a rate other than 1 so the normal path stays untouched.
+        let timePitch: AVAudioUnitTimePitch?
         let gainUnit: AVAudioUnitEffect
         let gainAU: ChannelGainAU      // raw reference for setting L/R gain
         let mixerNode: AVAudioMixerNode // unity; ramped down by fadeOutAndStopAll
@@ -28,11 +31,16 @@ class PlaybackEngine: ObservableObject {
         let loopEndPosition: Double?   // if set & > startPosition, audio loops in [start, end]
     }
     private var audioCues: [UUID: AudioCue] = [:]
-    /// Wall-clock moment each cue's audio is expected to start playing. Used
-    /// by `currentTime(for:)` to compute elapsed time for lyric sync,
-    /// independent of AVAudioEngine's sample-time accounting which is
-    /// unreliable across engine stop/restart cycles.
-    private var audioPlayStartDates: [UUID: Date] = [:]
+    /// Where a cue's playhead was at a wall-clock moment, and the tempo it
+    /// has run at since. `currentTime(for:)` extrapolates from this instead
+    /// of AVAudioEngine's sample-time accounting, which is unreliable across
+    /// engine stop/restart cycles. Re-anchored whenever the tempo changes.
+    private struct RateAnchor {
+        var date: Date
+        var position: Double
+        var rate: Double
+    }
+    private var audioRateAnchors: [UUID: RateAnchor] = [:]
 
     /// Number of output channels currently being driven (matches the
     /// CoreAudio device chosen via `AudioOutputManager`). Used to format
@@ -73,6 +81,8 @@ class PlaybackEngine: ObservableObject {
     private struct VideoStart {
         /// Position in the file the cue starts from (seconds).
         let itemTime: Double
+        /// Tempo multiplier the video plays at (pitch preserved).
+        let rate: Double
         var statusObservation: NSKeyValueObservation?
         var preparing = false
         var prepared = false
@@ -356,12 +366,14 @@ class PlaybackEngine: ObservableObject {
         } else {
             items = item.isMedia && item.isEnabled ? [item] : []
         }
+        let rate = store?.playbackRate(for: item) ?? item.playbackRate
         let endStr = item.endPosition.map { String(format: "%.2f", $0) } ?? "nil"
-        debugLog(String(format: "[ENGINE] play(%@) startPosition=%.2fs endPosition=%@",
-                        item.name, item.startPosition, endStr))
+        debugLog(String(format: "[ENGINE] play(%@) startPosition=%.2fs endPosition=%@ rate=%.2f",
+                        item.name, item.startPosition, endStr, rate))
         playSynchronized(items: items,
                          startTime: item.startPosition,
-                         endTime: item.endPosition)
+                         endTime: item.endPosition,
+                         rate: rate)
 
         // If the triggered track — or, failing that, any track started with
         // it — asks for lyrics, find a doc among them and open the presenter
@@ -493,13 +505,52 @@ class PlaybackEngine: ObservableObject {
         return audioCues[itemID] != nil || videoPlayers[itemID] != nil
     }
 
+    /// Changes the tempo of the playing cues among `items` in place. Returns
+    /// false when a playing audio cue has no tempo stage (it was started at
+    /// 100%), in which case the caller restarts it to hear the new tempo.
+    @discardableResult
+    func setPlaybackRate(_ rate: Double, for items: [PlaylistItem]) -> Bool {
+        var changedAll = true
+        for item in items {
+            if let cue = audioCues[item.id] {
+                guard let timePitch = cue.timePitch else { changedAll = false; continue }
+                let position = currentTime(for: item.id) ?? cue.startPosition
+                timePitch.rate = Float(rate)
+                audioRateAnchors[item.id] = RateAnchor(date: Date(), position: position, rate: rate)
+            }
+            // A video that has not been started yet is waiting at rate 0;
+            // setting a rate on it would start it early.
+            if let player = videoPlayers[item.id], player.rate != 0 {
+                player.rate = Float(rate)
+            }
+        }
+        if !changedAll { debugLog("[ENGINE] setPlaybackRate(\(rate)): a cue has no tempo stage, restart needed") }
+        return changedAll
+    }
+
+    /// Re-triggers `item` from where it is now, keeping its loop end. Used
+    /// when the tempo changes while it plays at 100% (no tempo stage in the
+    /// graph), so the new tempo is heard after a brief gap.
+    func restartForRateChange(item: PlaylistItem) {
+        let set = store?.playSet(for: item) ?? [item]
+        guard let reference = set.first(where: { audioCues[$0.id] != nil }),
+              let cue = audioCues[reference.id],
+              let position = currentTime(for: reference.id) else { return }
+        var trigger = item
+        trigger.startPosition = position
+        trigger.endPosition = cue.loopEndPosition
+        debugLog(String(format: "[ENGINE] restarting %@ at %.2fs for tempo change", item.name, position))
+        play(item: trigger)
+    }
+
     // ══════════════════════════════════════════════════════════════════
     // MARK: - Synchronized playback
     // ══════════════════════════════════════════════════════════════════
 
-    private func playSynchronized(items: [PlaylistItem], startTime: Double = 0, endTime: Double? = nil) {
+    private func playSynchronized(items: [PlaylistItem], startTime: Double = 0, endTime: Double? = nil,
+                                  rate: Double = 1) {
         let endStr = endTime.map { "\($0)" } ?? "nil"
-        debugLog("[ENGINE] playSynchronized: \(items.map { $0.name }) startTime=\(startTime)s endTime=\(endStr)")
+        debugLog("[ENGINE] playSynchronized: \(items.map { $0.name }) startTime=\(startTime)s endTime=\(endStr) rate=\(rate)")
         logPreplaySnapshot(items: items)
 
         var audioItems: [(item: PlaylistItem, cue: AudioCue)] = []
@@ -517,11 +568,11 @@ class PlaybackEngine: ObservableObject {
             }
 
             if item.mediaType == .audio {
-                if let cue = prepareAudioCue(for: item, startTime: startTime, endTime: endTime) {
+                if let cue = prepareAudioCue(for: item, startTime: startTime, endTime: endTime, rate: rate) {
                     audioItems.append((item: item, cue: cue))
                 }
             } else {
-                if let player = prepareVideoPlayer(for: item, startTime: startTime, endTime: endTime) {
+                if let player = prepareVideoPlayer(for: item, startTime: startTime, endTime: endTime, rate: rate) {
                     videoItems.append((item: item, player: player))
                 }
             }
@@ -551,6 +602,7 @@ class PlaybackEngine: ObservableObject {
             // Scheduled samples reach the listener late by the two limiter
             // look-aheads plus whatever the device itself adds.
             let outputDelay = (audioItems.first?.cue.gainAU.latency ?? 0)
+                + (audioItems.first?.cue.timePitch?.latency ?? 0)
                 + (outputLimiter?.auAudioUnit.latency ?? 0)
                 + outputNode.presentationLatency
             startHostSeconds = Self.hostSecondsNow() + outputDelay
@@ -567,13 +619,14 @@ class PlaybackEngine: ObservableObject {
                 debugLog("[ENGINE] Sync-starting \(audioItems.count) audio nodes")
                 for (item, cue) in audioItems {
                     cue.playerNode.play(at: syncTime)
-                    audioPlayStartDates[item.id] = wallStart
+                    audioRateAnchors[item.id] = RateAnchor(date: wallStart, position: startTime, rate: rate)
                 }
             } else {
                 debugLog("[ENGINE] No render time, starting immediately")
                 for (item, cue) in audioItems {
                     cue.playerNode.play()
-                    audioPlayStartDates[item.id] = Date()  // no pre-roll in this path
+                    // No pre-roll in this path.
+                    audioRateAnchors[item.id] = RateAnchor(date: Date(), position: startTime, rate: rate)
                 }
             }
         }
@@ -593,11 +646,13 @@ class PlaybackEngine: ObservableObject {
     // MARK: - Audio cue setup
     // ══════════════════════════════════════════════════════════════════
 
-    /// Builds the audio graph:  PlayerNode → ChannelGainAU → MixerNode → MainMixer
+    /// Builds the audio graph:  PlayerNode → [TimePitch] → ChannelGainAU → MixerNode → MainMixer
     /// All of the cue's volume and limiting happens inside the ChannelGainAU;
-    /// the mixer node stays at unity and exists for fade-outs.
+    /// the mixer node stays at unity and exists for fade-outs. The time-pitch
+    /// stage is only inserted for a rate other than 1.
     /// If startTime > 0, schedules from that offset. Skips if file is shorter than startTime.
-    private func prepareAudioCue(for item: PlaylistItem, startTime: Double = 0, endTime: Double? = nil) -> AudioCue? {
+    private func prepareAudioCue(for item: PlaylistItem, startTime: Double = 0, endTime: Double? = nil,
+                                 rate: Double = 1) -> AudioCue? {
         let file: AVAudioFile
         do {
             file = try AVAudioFile(forReading: item.fileURL)
@@ -629,6 +684,16 @@ class PlaybackEngine: ObservableObject {
         }
 
         let playerNode = AVAudioPlayerNode()
+        var timePitch: AVAudioUnitTimePitch? = nil
+        if rate != 1 {
+            let unit = AVAudioUnitTimePitch()
+            unit.rate = Float(rate)
+            unit.pitch = 0
+            // More overlapping grains than the default 8: cleaner on
+            // sustained material at the cost of a little CPU.
+            unit.overlap = 16
+            timePitch = unit
+        }
         let gainUnit   = AVAudioUnitEffect(audioComponentDescription: channelGainComponentDescription)
         let gainAU     = gainUnit.auAudioUnit as! ChannelGainAU
         let mixer      = AVAudioMixerNode()
@@ -658,15 +723,23 @@ class PlaybackEngine: ObservableObject {
         mixer.volume     = 1.0
 
         audioEngine.attach(playerNode)
+        if let timePitch = timePitch { audioEngine.attach(timePitch) }
         audioEngine.attach(gainUnit)
         audioEngine.attach(mixer)
 
         let inFmt  = file.processingFormat
         let outFmt = discreteAudioFormat(sampleRate: inFmt.sampleRate,
                                          channels: currentChannelCount)
-        audioEngine.connect(playerNode, to: gainUnit, format: inFmt)
+        if let timePitch = timePitch {
+            audioEngine.connect(playerNode, to: timePitch, format: inFmt)
+            audioEngine.connect(timePitch,  to: gainUnit,  format: inFmt)
+        } else {
+            audioEngine.connect(playerNode, to: gainUnit, format: inFmt)
+        }
         audioEngine.connect(gainUnit,   to: mixer,    format: outFmt)
         audioEngine.connect(mixer, to: audioEngine.mainMixerNode, format: outFmt)
+
+        let flushExtra = TimeInterval(timePitch?.latency ?? 0)
 
         // If a loop end point is set after the start, schedule the segment as a
         // looping buffer (start → end → start → end …). Otherwise play to EOF once.
@@ -698,7 +771,7 @@ class PlaybackEngine: ObservableObject {
                 // buffers still hold the tail (which chops the last fraction of
                 // a second when file SR != device SR — e.g. 44.1k file on 48k).
                 guard let playerNode = playerNode else { return }
-                self?.cueDidPlayBack(itemID: item.id, playerNode: playerNode)
+                self?.cueDidPlayBack(itemID: item.id, playerNode: playerNode, extraFlush: flushExtra)
             }
         } else {
             // PCM / WAV / AIFF path (and fallback if full decode failed):
@@ -713,7 +786,7 @@ class PlaybackEngine: ObservableObject {
                 // buffers still hold the tail (which chops the last fraction of
                 // a second when file SR != device SR — e.g. 44.1k file on 48k).
                 guard let playerNode = playerNode else { return }
-                self?.cueDidPlayBack(itemID: item.id, playerNode: playerNode)
+                self?.cueDidPlayBack(itemID: item.id, playerNode: playerNode, extraFlush: flushExtra)
             }
         }
 
@@ -721,7 +794,7 @@ class PlaybackEngine: ObservableObject {
             guard let endPos = endTime, endPos > startTime else { return nil }
             return endPos
         }()
-        let cue = AudioCue(playerNode: playerNode, gainUnit: gainUnit,
+        let cue = AudioCue(playerNode: playerNode, timePitch: timePitch, gainUnit: gainUnit,
                            gainAU: gainAU, mixerNode: mixer, file: file,
                            startPosition: startTime,
                            loopEndPosition: loopEnd)
@@ -735,7 +808,7 @@ class PlaybackEngine: ObservableObject {
             }
         }()
         let mutedStr = (asn == nil) ? " MUTED(no asn for device)" : ""
-        debugLog("[ENGINE] cue \(item.name): bus=\(busName) placement=\(placementStr) startCh0b=\(gainAU.startChannel) isMonoSum=\(gainAU.isMonoSum) isMuted=\(gainAU.isMuted) masterVol=\(item.masterVolume) L=\(item.leftVolume) R=\(item.rightVolume) limiter=\(item.limiterEnabled ? "+\(item.limiterBoostDB)dB" : "off") outChans=\(currentChannelCount)\(mutedStr)")
+        debugLog("[ENGINE] cue \(item.name): bus=\(busName) placement=\(placementStr) startCh0b=\(gainAU.startChannel) isMonoSum=\(gainAU.isMonoSum) isMuted=\(gainAU.isMuted) masterVol=\(item.masterVolume) L=\(item.leftVolume) R=\(item.rightVolume) limiter=\(item.limiterEnabled ? "+\(item.limiterBoostDB)dB" : "off") rate=\(rate) outChans=\(currentChannelCount)\(mutedStr)")
         return cue
     }
 
@@ -797,17 +870,19 @@ class PlaybackEngine: ObservableObject {
             // time. sampleTime is not reset cleanly across audioEngine
             // stop/restart, which caused subsequent plays to report the wrong
             // offset. Wall-clock is plenty accurate for a 30 Hz lyric timer.
-            guard let startDate = audioPlayStartDates[itemID] else {
+            // File time advances `rate` times as fast as the clock.
+            guard let anchor = audioRateAnchors[itemID] else {
                 return cue.startPosition
             }
-            let elapsed = max(0, Date().timeIntervalSince(startDate))
+            let elapsed = max(0, Date().timeIntervalSince(anchor.date)) * anchor.rate
+            let position = anchor.position + elapsed
             if let loopEnd = cue.loopEndPosition {
                 let loopLen = loopEnd - cue.startPosition
-                guard loopLen > 0 else { return cue.startPosition + elapsed }
-                let inLoop = elapsed.truncatingRemainder(dividingBy: loopLen)
+                guard loopLen > 0 else { return position }
+                let inLoop = max(0, position - cue.startPosition).truncatingRemainder(dividingBy: loopLen)
                 return cue.startPosition + inLoop
             }
-            return cue.startPosition + elapsed
+            return position
         }
         if let player = videoPlayers[itemID] {
             let t = player.currentTime().seconds
@@ -857,8 +932,9 @@ class PlaybackEngine: ObservableObject {
 
     /// Completion callback for a cue's scheduled audio; called on an
     /// AVFoundation thread once the player's last frames have been rendered.
-    private func cueDidPlayBack(itemID: UUID, playerNode: AVAudioPlayerNode) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.tailFlushSeconds) { [weak self, weak playerNode] in
+    private func cueDidPlayBack(itemID: UUID, playerNode: AVAudioPlayerNode, extraFlush: TimeInterval = 0) {
+        // `extraFlush`: the tempo stage, when present, holds more of the tail.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.tailFlushSeconds + extraFlush) { [weak self, weak playerNode] in
             guard let self = self, let playerNode = playerNode else { return }
             // Only tear down the cue this callback belongs to. If the item
             // was stopped or re-triggered in the meantime, `audioCues` holds
@@ -878,13 +954,15 @@ class PlaybackEngine: ObservableObject {
     }
 
     private func stopAudio(itemID: UUID) {
-        audioPlayStartDates.removeValue(forKey: itemID)
+        audioRateAnchors.removeValue(forKey: itemID)
         guard let cue = audioCues.removeValue(forKey: itemID) else { return }
         cue.playerNode.stop()
         audioEngine.disconnectNodeOutput(cue.playerNode)
+        if let timePitch = cue.timePitch { audioEngine.disconnectNodeOutput(timePitch) }
         audioEngine.disconnectNodeOutput(cue.gainUnit)
         audioEngine.disconnectNodeOutput(cue.mixerNode)
         audioEngine.detach(cue.playerNode)
+        if let timePitch = cue.timePitch { audioEngine.detach(timePitch) }
         audioEngine.detach(cue.gainUnit)
         audioEngine.detach(cue.mixerNode)
     }
@@ -893,10 +971,13 @@ class PlaybackEngine: ObservableObject {
     // MARK: - Video player setup
     // ══════════════════════════════════════════════════════════════════
 
-    private func prepareVideoPlayer(for item: PlaylistItem, startTime: Double = 0, endTime: Double? = nil) -> AVPlayer? {
+    private func prepareVideoPlayer(for item: PlaylistItem, startTime: Double = 0, endTime: Double? = nil,
+                                    rate: Double = 1) -> AVPlayer? {
         let player = AVPlayer(url: item.fileURL)
         player.automaticallyWaitsToMinimizeStalling = false
         player.volume = item.masterVolume
+        // Keep pitch when the tempo is changed; spectral is the cleanest.
+        player.currentItem?.audioTimePitchAlgorithm = .spectral
 
         // Check duration — skip if video is shorter than start time
         if startTime > 0 {
@@ -913,7 +994,7 @@ class PlaybackEngine: ObservableObject {
 
         // Get the player ready to start on cue: once it reports ready, park
         // it on the start frame and preroll. See `prepareVideoStart`.
-        videoStarts[item.id] = VideoStart(itemTime: startTime)
+        videoStarts[item.id] = VideoStart(itemTime: startTime, rate: rate)
         let itemID = item.id
         videoStarts[itemID]?.statusObservation = player.observe(\.status, options: [.initial, .new]) { [weak self] player, _ in
             guard player.status != .unknown else { return }
@@ -979,7 +1060,7 @@ class PlaybackEngine: ObservableObject {
                 guard let self = self, let player = player,
                       self.videoPlayers[itemID] === player,
                       player.status == .readyToPlay else { return }
-                player.preroll(atRate: 1.0) { [weak self, weak player] _ in
+                player.preroll(atRate: Float(state.rate)) { [weak self, weak player] _ in
                     DispatchQueue.main.async {
                         guard let self = self, let player = player,
                               self.videoPlayers[itemID] === player else { return }
@@ -1004,16 +1085,16 @@ class PlaybackEngine: ObservableObject {
 
         // A synchronized start is only legal on a ready player.
         guard player.status == .readyToPlay else {
-            player.play()
+            player.rate = Float(state.rate)
             return
         }
         let hostStart = max(anchor, Self.hostSecondsNow() + Self.videoStartLeadSeconds)
-        let itemTime = state.itemTime + (hostStart - anchor)
+        let itemTime = state.itemTime + (hostStart - anchor) * state.rate
         if hostStart > anchor {
             debugLog(String(format: "[ENGINE] video ready %.0f ms late; joining at %.2fs",
                             (hostStart - anchor) * 1000, itemTime))
         }
-        player.setRate(1.0,
+        player.setRate(Float(state.rate),
                        time: CMTime(seconds: itemTime, preferredTimescale: 1_000_000),
                        atHostTime: CMTime(seconds: hostStart, preferredTimescale: 1_000_000_000))
     }

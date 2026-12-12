@@ -399,6 +399,67 @@ struct ItemInspectorView: View {
         return item.limiterBoostDB
     }
 
+    /// Tempo slider for a group header or a loose track: speeds playback up
+    /// or down without changing pitch. Live while the group plays with a
+    /// tempo stage in its graph; a change away from 100% mid-play restarts
+    /// the group from where it is.
+    private func tempoControl(for index: Int, id: UUID) -> some View {
+        let item = store.items[safe: index]
+        let rate = item?.playbackRate ?? 1
+        let bpm = store.tempoSourcePath(forItemID: id).flatMap { tempo.cache[$0]?.bpm }
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Tempo").font(.headline)
+                Spacer()
+                if rate != 1 {
+                    Button("Reset") {
+                        store.pushUndo()
+                        setPlaybackRate(1, at: index, commit: true)
+                    }
+                    .controlSize(.small)
+                }
+            }
+            HStack(spacing: 8) {
+                Slider(value: Binding(
+                    get: { rate },
+                    set: { setPlaybackRate($0, at: index, commit: false) }
+                ), in: PlaylistItem.playbackRateRange, step: 0.01) { editing in
+                    if editing {
+                        store.pushUndo()
+                    } else if let current = store.items[safe: index]?.playbackRate {
+                        setPlaybackRate(current, at: index, commit: true)
+                    }
+                }
+                Text(String(format: "%.0f%%", rate * 100))
+                    .frame(width: 44, alignment: .trailing)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundColor(rate != 1 ? .orange : .secondary)
+            }
+            if let bpm = bpm {
+                Text(rate != 1
+                     ? String(format: "%.1f → %.1f BPM", bpm, bpm * rate)
+                     : String(format: "%.1f BPM as recorded", bpm))
+                    .font(.caption2).foregroundColor(.secondary)
+            }
+            Text("Pitch stays the same. Markers, lyrics and video follow the new tempo.")
+                .font(.caption2).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Stores `rate` on the item and pushes it to anything playing. With
+    /// `commit` (slider released), a group that could not be changed in
+    /// place is restarted at the new tempo.
+    private func setPlaybackRate(_ rate: Double, at index: Int, commit: Bool) {
+        guard index < store.items.count else { return }
+        store.items[index].playbackRate = rate
+        let item = store.items[index]
+        let changedLive = playbackEngine.setPlaybackRate(rate, for: store.playSet(for: item))
+        if commit, !changedLive, store.isPlaying(item) {
+            playbackEngine.restartForRateChange(item: item)
+        }
+    }
+
     /// Button that writes the audio between the start and end markers to an
     /// MP3 the user picks a location for.
     private func exportClipRow(for index: Int) -> some View {
@@ -569,6 +630,10 @@ struct ItemInspectorView: View {
 
                 Divider()
 
+                tempoControl(for: index, id: id)
+
+                Divider()
+
                 ColorTagPicker(
                     value: store.items[safe: index]?.colorTag ?? .none,
                     onChange: { newTag in
@@ -638,6 +703,13 @@ struct ItemInspectorView: View {
 
                 if store.items[safe: index]?.mediaType == .audio {
                     exportClipRow(for: index)
+                }
+
+                // Tempo lives on the group header for grouped tracks.
+                if store.items[safe: index]?.mediaType == .audio,
+                   store.groupHeaderIndex(forItemAt: index) == nil {
+                    Divider()
+                    tempoControl(for: index, id: id)
                 }
 
                 // Target display (video only — audio uses this field via Lyrics tab)

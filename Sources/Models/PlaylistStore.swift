@@ -233,6 +233,14 @@ class PlaylistStore: ObservableObject {
         return items[index].isMedia && items[index].isEnabled ? [items[index]] : []
     }
 
+    /// Tempo `item` plays at: its group header's rate when it sits in a
+    /// group, otherwise its own.
+    func playbackRate(for item: PlaylistItem) -> Double {
+        guard let index = items.firstIndex(where: { $0.id == item.id }),
+              let header = groupHeaderIndex(forItemAt: index) else { return item.playbackRate }
+        return items[header].playbackRate
+    }
+
     /// False for an entry that is unchecked, or that sits in a group whose
     /// header is unchecked.
     func isEffectivelyEnabled(at index: Int) -> Bool {
