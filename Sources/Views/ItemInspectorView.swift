@@ -430,10 +430,11 @@ struct ItemInspectorView: View {
                         setPlaybackRate(current, at: index, commit: true)
                     }
                 }
-                Text(String(format: "%.0f%%", rate * 100))
-                    .frame(width: 44, alignment: .trailing)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(rate != 1 ? .orange : .secondary)
+                TempoPercentField(rate: rate, bpm: bpm) { newRate in
+                    guard newRate != store.items[safe: index]?.playbackRate else { return }
+                    store.pushUndo()
+                    setPlaybackRate(newRate, at: index, commit: true)
+                }
             }
             if let bpm = bpm {
                 Text(rate != 1
@@ -892,6 +893,91 @@ struct ColorTagPicker: View {
         case .blue:   return .blue
         case .purple: return .purple
         }
+    }
+}
+
+// MARK: - Tempo Percent Field
+
+/// The tempo value next to the slider: looks like a label, but clicking it
+/// lets the user type a percentage (or a ratio like 1.1, or "111 bpm" when
+/// the track's tempo is known). Return or clicking away commits; Escape
+/// puts the old value back.
+struct TempoPercentField: View {
+    let rate: Double
+    let bpm: Double?
+    let onCommit: (Double) -> Void
+
+    @State private var draft = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField("", text: $draft)
+            .textFieldStyle(.plain)
+            .multilineTextAlignment(.trailing)
+            .frame(width: 48)
+            .font(.system(.caption, design: .monospaced))
+            .foregroundColor(rate != 1 ? .orange : .secondary)
+            .focused($focused)
+            .help("Click to type a tempo: 110, 110%, 1.1" + (bpm != nil ? " or 111 bpm" : ""))
+            .onAppear { draft = Self.label(for: rate) }
+            .onChange(of: rate) { _, newRate in
+                if !focused { draft = Self.label(for: newRate) }
+            }
+            .onChange(of: focused) { _, isFocused in
+                if isFocused {
+                    draft = String(format: "%.0f", rate * 100)
+                    // Select the whole number so typing replaces it.
+                    DispatchQueue.main.async {
+                        (NSApp.keyWindow?.firstResponder as? NSTextView)?.selectAll(nil)
+                    }
+                } else {
+                    commit()
+                }
+            }
+            .onSubmit {
+                commit()
+                // Hand the keyboard back to the playlist so the spacebar
+                // plays the next song instead of typing into this field.
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
+            .onExitCommand {
+                draft = Self.label(for: rate)
+                NSApp.keyWindow?.makeFirstResponder(nil)
+            }
+    }
+
+    private static func label(for rate: Double) -> String {
+        String(format: "%.0f%%", rate * 100)
+    }
+
+    private func commit() {
+        defer { draft = Self.label(for: rate) }
+        guard let parsed = Self.parse(draft, bpm: bpm) else { return }
+        let range = PlaylistItem.playbackRateRange
+        let clamped = min(max(parsed, range.lowerBound), range.upperBound)
+        // Round to the slider's 1% steps so the label and slider agree.
+        onCommit((clamped * 100).rounded() / 100)
+    }
+
+    /// "110" and "110%" are percentages, "1.1" is a ratio, "111 bpm" is a
+    /// target tempo when the recorded tempo is known.
+    static func parse(_ text: String, bpm: Double?) -> Double? {
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var asBPM = false
+        if t.hasSuffix("bpm") {
+            asBPM = true
+            t = String(t.dropLast(3))
+        } else if t.hasSuffix("%") {
+            t = String(t.dropLast())
+        }
+        t = t.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(t), value > 0 else { return nil }
+        if asBPM {
+            guard let bpm = bpm, bpm > 0 else { return nil }
+            return value / bpm
+        }
+        // Anything under 10 can only be a ratio (the range is 75–125%).
+        return value < 10 ? value : value / 100
     }
 }
 
