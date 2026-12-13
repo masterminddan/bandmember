@@ -189,7 +189,7 @@ struct ItemInspectorView: View {
     private func multiVolumeSlider(
         label: String,
         keyPath: WritableKeyPath<PlaylistItem, Float>,
-        maxValue: Float = 4.0
+        maxValue: Float = PlaylistItem.maxMasterVolume
     ) -> some View {
         let common = multiSelectVolume(keyPath)
         VolumeSlider(
@@ -430,7 +430,13 @@ struct ItemInspectorView: View {
                         setPlaybackRate(current, at: index, commit: true)
                     }
                 }
-                TempoPercentField(rate: rate, bpm: bpm) { newRate in
+                PercentField(
+                    value: rate,
+                    range: PlaylistItem.playbackRateRange,
+                    color: rate != 1 ? .orange : .secondary,
+                    help: "Click to type a tempo: 110, 110%, 1.1" + (bpm != nil ? " or 111 bpm" : ""),
+                    parse: { PercentInput.parse($0, bpm: bpm, ratioBelow: 10) }
+                ) { newRate in
                     guard newRate != store.items[safe: index]?.playbackRate else { return }
                     store.pushUndo()
                     setPlaybackRate(newRate, at: index, commit: true)
@@ -896,15 +902,22 @@ struct ColorTagPicker: View {
     }
 }
 
-// MARK: - Tempo Percent Field
+// MARK: - Percent Field
 
-/// The tempo value next to the slider: looks like a label, but clicking it
-/// lets the user type a percentage (or a ratio like 1.1, or "111 bpm" when
-/// the track's tempo is known). Return or clicking away commits; Escape
-/// puts the old value back.
-struct TempoPercentField: View {
-    let rate: Double
-    let bpm: Double?
+/// The value next to a slider: looks like a label, but clicking it lets the
+/// user type a new value. Return or clicking away commits; Escape puts the
+/// old value back. Values are clamped to `range` and rounded to whole
+/// percents so the label and the slider agree.
+struct PercentField: View {
+    /// Current value, 1 = 100%.
+    let value: Double
+    let range: ClosedRange<Double>
+    let color: Color
+    /// Shown instead of the percentage (multi-select "Mixed").
+    var placeholder: String? = nil
+    var help: String = "Click to type a value"
+    /// Turns the typed text into a value; nil leaves the old value.
+    var parse: (String) -> Double? = { PercentInput.parse($0) }
     let onCommit: (Double) -> Void
 
     @State private var draft = ""
@@ -916,16 +929,20 @@ struct TempoPercentField: View {
             .multilineTextAlignment(.trailing)
             .frame(width: 48)
             .font(.system(.caption, design: .monospaced))
-            .foregroundColor(rate != 1 ? .orange : .secondary)
+            .foregroundColor(color)
+            .italic(placeholder != nil && !focused)
             .focused($focused)
-            .help("Click to type a tempo: 110, 110%, 1.1" + (bpm != nil ? " or 111 bpm" : ""))
-            .onAppear { draft = Self.label(for: rate) }
-            .onChange(of: rate) { _, newRate in
-                if !focused { draft = Self.label(for: newRate) }
+            .help(help)
+            .onAppear { draft = label }
+            .onChange(of: value) { _, _ in
+                if !focused { draft = label }
+            }
+            .onChange(of: placeholder) { _, _ in
+                if !focused { draft = label }
             }
             .onChange(of: focused) { _, isFocused in
                 if isFocused {
-                    draft = String(format: "%.0f", rate * 100)
+                    draft = placeholder == nil ? String(format: "%.0f", value * 100) : ""
                     // Select the whole number so typing replaces it.
                     DispatchQueue.main.async {
                         (NSApp.keyWindow?.firstResponder as? NSTextView)?.selectAll(nil)
@@ -941,43 +958,58 @@ struct TempoPercentField: View {
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
             .onExitCommand {
-                draft = Self.label(for: rate)
+                draft = label
                 NSApp.keyWindow?.makeFirstResponder(nil)
             }
     }
 
-    private static func label(for rate: Double) -> String {
-        String(format: "%.0f%%", rate * 100)
+    private var label: String {
+        placeholder ?? String(format: "%.0f%%", value * 100)
     }
 
     private func commit() {
-        defer { draft = Self.label(for: rate) }
-        guard let parsed = Self.parse(draft, bpm: bpm) else { return }
-        let range = PlaylistItem.playbackRateRange
+        defer { draft = label }
+        guard let parsed = parse(draft) else { return }
         let clamped = min(max(parsed, range.lowerBound), range.upperBound)
-        // Round to the slider's 1% steps so the label and slider agree.
         onCommit((clamped * 100).rounded() / 100)
     }
+}
 
-    /// "110" and "110%" are percentages, "1.1" is a ratio, "111 bpm" is a
-    /// target tempo when the recorded tempo is known.
-    static func parse(_ text: String, bpm: Double?) -> Double? {
+/// Turns what the user typed into a slider value (1 = 100%).
+enum PercentInput {
+    /// "110" and "110%" are percentages, "+6 dB" / "-3db" are gain changes,
+    /// "111 bpm" is a target tempo when `bpm` is known, and a bare number
+    /// below `ratioBelow` is a ratio ("1.1" for the tempo field).
+    static func parse(_ text: String, bpm: Double? = nil, ratioBelow: Double? = nil) -> Double? {
         var t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        var asBPM = false
+        enum Unit { case percent, decibels, bpm, bare }
+        var unit = Unit.bare
         if t.hasSuffix("bpm") {
-            asBPM = true
+            unit = .bpm
             t = String(t.dropLast(3))
+        } else if t.hasSuffix("db") {
+            unit = .decibels
+            t = String(t.dropLast(2))
         } else if t.hasSuffix("%") {
+            unit = .percent
             t = String(t.dropLast())
         }
         t = t.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
-        guard let value = Double(t), value > 0 else { return nil }
-        if asBPM {
-            guard let bpm = bpm, bpm > 0 else { return nil }
+        if t.hasPrefix("+") { t.removeFirst() }
+        guard let value = Double(t), value.isFinite else { return nil }
+        switch unit {
+        case .decibels:
+            return pow(10, value / 20)
+        case .bpm:
+            guard let bpm = bpm, bpm > 0, value > 0 else { return nil }
             return value / bpm
+        case .percent:
+            return value >= 0 ? value / 100 : nil
+        case .bare:
+            guard value >= 0 else { return nil }
+            if let limit = ratioBelow, value < limit { return value }
+            return value / 100
         }
-        // Anything under 10 can only be a ratio (the range is 75–125%).
-        return value < 10 ? value : value / 100
     }
 }
 
@@ -986,7 +1018,7 @@ struct TempoPercentField: View {
 struct VolumeSlider: View {
     let label: String
     @Binding var value: Float
-    var maxValue: Float = 4.0
+    var maxValue: Float = PlaylistItem.maxMasterVolume
     var onEditStart: (() -> Void)? = nil
     /// When non-nil, replaces the right-hand percentage label and renders
     /// the slider in a "neutral" appearance — used in multi-select to mean
@@ -1002,17 +1034,18 @@ struct VolumeSlider: View {
                 if editing { onEditStart?() }
             }
             .opacity(mixedLabel != nil ? 0.5 : 1.0)
-            if let mixed = mixedLabel {
-                Text(mixed)
-                    .frame(width: 44, alignment: .trailing)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.secondary.opacity(0.7))
-                    .italic()
-            } else {
-                Text(String(format: "%.0f%%", value * 100))
-                    .frame(width: 44, alignment: .trailing)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(value > 1.0 ? .orange : .secondary)
+            PercentField(
+                value: Double(value),
+                range: 0...Double(maxValue),
+                color: mixedLabel != nil ? .secondary.opacity(0.7)
+                     : (value > 1.0 ? .orange : .secondary),
+                placeholder: mixedLabel,
+                help: "Click to type a level: 150, 150% or +6 dB"
+            ) { newValue in
+                let rounded = Float(newValue)
+                guard mixedLabel != nil || rounded != value else { return }
+                onEditStart?()
+                value = rounded
             }
         }
     }
